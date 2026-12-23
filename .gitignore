@@ -1,0 +1,5 @@
+__pycache__/
+out/
+models/
+.venv/
+sample-reel.mp4

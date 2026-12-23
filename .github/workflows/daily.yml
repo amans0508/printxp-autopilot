@@ -1,0 +1,91 @@
+name: Daily reel
+on:
+  schedule:
+    - cron: "23 12 * * *" # 12:23 UTC every day
+  workflow_dispatch:
+    inputs:
+      post:
+        description: Post to Instagram (untick to only make the video)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: daily-reel
+
+jobs:
+  reel:
+    # Daily runs start only once the repository variable AUTOPILOT is set to on
+    if: github.event_name != 'schedule' || vars.AUTOPILOT == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: github-pages
+    env:
+      MODELS: https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: kokoro-v1.0-int8
+      - name: Install
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          pip install -r requirements.txt
+          mkdir -p models
+          [ -f models/model.onnx ] || curl -fsSL --retry 3 -o models/model.onnx "$MODELS/kokoro-v1.0.int8.onnx"
+          [ -f models/voices.bin ] || curl -fsSL --retry 3 -o models/voices.bin "$MODELS/voices-v1.0.bin"
+          sha256sum -c models.sha256
+      - name: Find a story and make the reel
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python make_reel.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reel
+          path: |
+            out/site
+            out/post.json
+          retention-days: 14
+      - name: Remember the topic
+        run: |
+          git config user.name "reel-bot"
+          git config user.email "reel-bot@users.noreply.github.com"
+          git add history.json
+          git commit -m "Reel for $(date -u +%F)"
+          git push
+      - name: Put the video at a public link
+        if: github.event_name == 'schedule' || inputs.post
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: out/site
+      - id: pages
+        if: github.event_name == 'schedule' || inputs.post
+        uses: actions/deploy-pages@v5
+      - name: Post to Instagram
+        if: github.event_name == 'schedule' || inputs.post
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          PAGE_URL: ${{ steps.pages.outputs.page_url }}
+        run: python instagram.py publish "$PAGE_URL"
+      - name: Renew the Instagram token
+        # Tokens last 60 days. Renewing daily keeps it from ever running out.
+        # A token under 24 hours old can't be renewed yet, so a failure here is not fatal.
+        if: always() && github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ secrets.SECRETS_PAT }}
+        run: |
+          new=$(python instagram.py renew)
+          echo "::add-mask::$new"
+          printf '%s' "$new" | gh secret set IG_ACCESS_TOKEN --repo "$GITHUB_REPOSITORY"
